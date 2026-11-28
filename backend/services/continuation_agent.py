@@ -144,6 +144,7 @@ def _sources_from_chunks(chunks: list[dict]) -> list[dict]:
             year=payload.get("year"),
             page_number=payload.get("page_number"),
             text_anchor=payload.get("text_preview"),
+            snippet=(payload.get("text") or "")[:1200],
             score=1.0,
             chunk_id=payload.get("chunk_id"),
         ))
