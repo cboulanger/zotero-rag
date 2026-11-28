@@ -83,11 +83,13 @@ class TextChunker:
             try:
                 logger.info(f"Loading spaCy model: {self.model_name}")
                 self._nlp = spacy.load(self.model_name)
-                # Disable unnecessary components for performance (keep only sentence segmentation)
-                # Most models have 'parser' which does sentence segmentation
+                # Disable unnecessary components for performance (keep only sentence segmentation).
+                # NOTE: tok2vec must stay enabled — parser relies on it to set sentence
+                # boundaries. Without it doc.sents yields one giant "sentence" per page,
+                # so max_chunk_size is never enforced and each page becomes a single chunk.
                 enabled = []
                 for pipe_name in self._nlp.pipe_names:
-                    if pipe_name in ["parser", "sentencizer", "senter"]:
+                    if pipe_name in ["tok2vec", "parser", "sentencizer", "senter"]:
                         enabled.append(pipe_name)
                 if enabled:
                     self._nlp.select_pipes(enable=enabled)
@@ -124,10 +126,10 @@ class TextChunker:
 
                     # Try loading again
                     self._nlp = spacy.load(self.model_name)
-                    # Disable unnecessary components
+                    # Disable unnecessary components (tok2vec must stay for parser sents)
                     enabled = []
                     for pipe_name in self._nlp.pipe_names:
-                        if pipe_name in ["parser", "sentencizer", "senter"]:
+                        if pipe_name in ["tok2vec", "parser", "sentencizer", "senter"]:
                             enabled.append(pipe_name)
                     if enabled:
                         self._nlp.select_pipes(enable=enabled)
