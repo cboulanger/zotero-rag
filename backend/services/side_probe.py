@@ -69,7 +69,10 @@ async def _request(side: str, service: Any) -> None:
         else:
             await service.embed_text(f"status check {time.time()}")
     else:
-        await service.generate("Reply with OK.", max_tokens=1)
+        # Reasoning models spend the first tokens on internal reasoning, so a 1-token
+        # probe returns empty content (finish_reason='length') and looks like an outage.
+        # 128 leaves room for both the reasoning and the answer on a trivial prompt.
+        await service.generate("Reply with OK.", max_tokens=128)
 
 
 def _describe(exc: BaseException) -> tuple[str, bool]:
