@@ -605,6 +605,9 @@ class SourceInfo(BaseModel):
     year: int | None = None
     page_number: int | None = None
     text_anchor: str | None = None
+    # Text of the representative chunk, truncated — the plugin highlights it in
+    # the PDF when the user clicks the citation.
+    snippet: str | None = None
     score: float
     chunk_id: str | None = None   # payload chunk_id backing this citation's representative
                                    # chunk — lets a follow-up turn re-fetch the same evidence
@@ -1159,6 +1162,7 @@ class RAGEngine:
                 # the PDF at its natural start when page is absent.
                 page_number=None,
                 text_anchor=metadata.text_preview,
+                snippet=(chunk.text or "")[:1200],
                 score=result.score,
                 chunk_id=metadata.chunk_id,
             )

@@ -48,6 +48,10 @@ class SourceCitation(BaseModel):
     title: str
     page_number: Optional[int] = None
     text_anchor: Optional[str] = None  # First 5 words of chunk
+    # Full text of the representative chunk (truncated). The plugin uses it to
+    # highlight the cited passage in the PDF: answers may be in another language
+    # than the source, so the answer text itself cannot be matched against the PDF.
+    snippet: Optional[str] = None
     relevance_score: float
 
 
@@ -316,6 +320,7 @@ async def query_libraries(
                 title=source.title,
                 page_number=source.page_number,
                 text_anchor=source.text_anchor,
+                snippet=source.snippet,
                 relevance_score=source.score
             )
             for source in result.sources
