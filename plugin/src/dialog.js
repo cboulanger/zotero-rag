@@ -2306,7 +2306,13 @@ var ZoteroRAGDialog = {
 		if (!container || !this.plugin) return;
 		const libraryMap = this.plugin.buildLibraryMap(this.libraryIds);
 		let html = this.turns
-			.map(({ question, result }) => this.plugin.formatTurnHTML(question, result, libraryMap))
+			.map(({ question, result }, turnIdx) => {
+				// Tag citation anchors with their turn so a click can resolve the right
+				// source snippet even in a multi-turn transcript (see highlightCitation).
+				return this.plugin
+					.formatTurnHTML(question, result, libraryMap)
+					.replace(/<a href="(zotero:\/\/[^"]*)"/g, `<a data-turn="${turnIdx}" href="$1"`);
+			})
 			.join('<hr/>');
 		html = html.replace(/href="(zotero:\/\/[^"]*)"/g, 'data-zotero-href="$1"');
 		container.innerHTML = html;
@@ -2367,6 +2373,10 @@ var ZoteroRAGDialog = {
 				if (!anchor) return;
 				event.preventDefault();
 				this.openZoteroLink(anchor.href);
+				// Jump-and-highlight: the PDF opens at the cited page, then the cited
+				// passage is highlighted in that reader. Fire-and-forget — a failure
+				// here must never break navigation.
+				this.highlightCitation(anchor);
 			});
 		}
 	},
@@ -2407,6 +2417,414 @@ var ZoteroRAGDialog = {
 			// @ts-ignore - Zotero is a global in this context
 			Zotero.logError(error);
 		}
+	},
+
+	/**
+	 * Highlight the passage behind a clicked citation inside the PDF reader.
+	 *
+	 * The jump alone (zotero://open-pdf?...?page=N) lands on the right page but
+	 * leaves the reader to the user. This paints a transient highlight on the
+	 * passage so the eye lands on it directly.
+	 *
+	 * Transient by design: nothing is written to Zotero. Each click replaces the
+	 * previous highlight, and each reader keeps its own last highlight, so a PDF
+	 * you go back to still shows where you last clicked in it.
+	 *
+	 * The text highlighted is the source's `snippet` (the representative chunk
+	 * text, always English) rather than the answer text: the answer may be in
+	 * another language, so it cannot be matched against the PDF.
+	 * @param {HTMLAnchorElement} anchor - The clicked citation anchor
+	 * @returns {Promise<void>}
+	 */
+	async highlightCitation(anchor) {
+		try {
+			// @ts-ignore - Zotero is a global in this context
+			if (!Zotero.Reader) {
+				this.highlightLog('Zotero.Reader unavailable');
+				return;
+			}
+			const turnRaw = parseInt(anchor.getAttribute('data-turn') || '', 10);
+			const sourceRaw = parseInt(anchor.getAttribute('data-source') || '', 10);
+			const turn = Number.isNaN(turnRaw) ? this.turns[this.turns.length - 1] : this.turns[turnRaw];
+			const sources = (turn && turn.result && turn.result.sources) || [];
+			let source = Number.isNaN(sourceRaw) ? null : sources[sourceRaw - 1];
+			if (!source) {
+				// data-source can be stripped by the dialog's HTML sanitizer on some
+				// versions. Fall back to the tooltip (the source's text_anchor), then
+				// to "the only source on this page".
+				const title = anchor.getAttribute('title') || '';
+				if (title) {
+					source = sources.find((s) => s && s.text_anchor === title) || null;
+				}
+				if (!source) {
+					const pageMatch = /[?&]page=(\d+)/.exec(anchor.getAttribute('href') || '');
+					const samePage = sources.filter((s) => s && pageMatch
+						&& String(s.page_number) === pageMatch[1]);
+					if (samePage.length === 1) source = samePage[0];
+				}
+			}
+			if (!source) {
+				this.highlightLog(`no source for anchor (data-source=${anchor.getAttribute('data-source')}, turns=${this.turns.length})`);
+				return;
+			}
+			const snippet = source.snippet;
+			if (!snippet) {
+				this.highlightLog('source has no snippet (backend not patched?)');
+				return;
+			}
+			// The anchor's own page is authoritative: `[S1:2]` carries it, while the
+			// backend's page_number is sometimes the string "None".
+			const pageMatch = /[?&]page=(\d+)/.exec(anchor.getAttribute('href') || '');
+			const page = pageMatch ? parseInt(pageMatch[1], 10) : null;
+
+			const reader = await this.waitForActiveReader();
+			if (!reader) {
+				this.highlightLog('reader tab not found within 3s');
+				return;
+			}
+			const lead = this.citationLeadText(anchor);
+			await this.applyReaderHighlight(reader, snippet, page, lead);
+		} catch (error) {
+			// @ts-ignore - Zotero is a global in this context
+			Zotero.logError(error);
+		}
+	},
+
+	/**
+	 * The text the answer put immediately before a citation. Models quote the source
+	 * right before linking it ("…states: “…” (Seim et al., 2024, p. 2)"), so the last
+	 * quoted span there is the sentence the user clicked on.
+	 * @param {HTMLAnchorElement} anchor - Clicked citation link
+	 * @returns {string} The quoted sentence, or '' when the anchor has none
+	 */
+	citationLeadText(anchor) {
+		try {
+			const parent = anchor.parentNode;
+			if (!parent || !anchor.ownerDocument) return '';
+			const range = anchor.ownerDocument.createRange();
+			range.setStartBefore(parent.firstChild || anchor);
+			range.setEndBefore(anchor);
+			const before = range.toString().replace(/\s+/g, ' ').trim();
+			const quotes = [...before.matchAll(/[\u201c"]([^\u201d"]{40,600})[\u201d"]/g)];
+			if (quotes.length) return quotes[quotes.length - 1][1].trim();
+			const sentences = before.split(/(?<=[.!?])\s+/);
+			const last = (sentences[sentences.length - 1] || '').trim();
+			return last.split(' ').length >= 8 ? last : '';
+		} catch (error) {
+			return '';
+		}
+	},
+
+	/**
+	 * Wait for the reader tab opened by the just-dispatched zotero:// URI.
+	 * @returns {Promise<any|null>} The reader instance, or null after ~3s
+	 */
+	async waitForActiveReader() {
+		// @ts-ignore - Zotero is a global in this context
+		const mainWin = Zotero.getMainWindow();
+		for (let i = 0; i < 30; i++) {
+			const tabID = mainWin && mainWin.Zotero_Tabs && mainWin.Zotero_Tabs.selectedID;
+			// @ts-ignore - Zotero is a global in this context
+			const reader = tabID ? Zotero.Reader.getByTabID(tabID) : null;
+			if (reader) {
+				if (reader._initPromise) await reader._initPromise;
+				return reader;
+			}
+			await new Promise((resolve) => setTimeout(resolve, 100));
+		}
+		return null;
+	},
+
+	/**
+	 * Drive pdf.js's own find controller with the snippet, longest match first.
+	 * The controller already handles whitespace, hyphenated line breaks and
+	 * diacritics, and its highlight is transient — exactly what is wanted here.
+	 * @param {any} reader - Zotero reader instance
+	 * @param {string} snippet - Passage text from the backend
+	 * @returns {Promise<boolean>} Whether any match was highlighted
+	 */
+	/**
+	 * The window of a Zotero reader tab, however it is exposed.
+	 * @param {any} reader - Zotero reader instance
+	 * @returns {any} The reader's window, or null
+	 */
+	/**
+	 * Strip Xray wrappers: `PDFViewerApplication` is an expando on a content
+	 * window, and expandos are invisible through Xrays.
+	 * @param {any} win - A window
+	 * @returns {any} The unwrapped window, or null
+	 */
+	unwrapWindow(win) {
+		if (!win) return null;
+		try {
+			return win.wrappedJSObject || win;
+		} catch (error) {
+			return win;
+		}
+	},
+
+	/**
+	 * The window that actually hosts pdf.js. Zotero renders the viewer inside a
+	 * nested iframe of `reader.html` (`pdf/web/viewer.html`), so `reader._iframeWindow`
+	 * is the reader shell — searching it finds no pages. Try the known internals
+	 * first, then discover the nested frame.
+	 * @param {any} reader - Zotero reader instance
+	 * @returns {any} The viewer window, or null
+	 */
+	readerWindow(reader) {
+		if (!reader) return null;
+		const primary = reader._internalReader && reader._internalReader._primaryView;
+		const candidates = [primary && primary._iframeWindow, reader._iframeWindow]
+			.map((win) => this.unwrapWindow(win))
+			.filter(Boolean);
+		for (const win of candidates) {
+			if (win.PDFViewerApplication && win.document
+				&& win.document.querySelector('.page[data-page-number]')) {
+				return win;
+			}
+		}
+		for (const win of candidates) {
+			if (!win.document || !win.document.querySelectorAll) continue;
+			for (const frame of win.document.querySelectorAll('iframe')) {
+				const inner = this.unwrapWindow(frame.contentWindow);
+				if (inner && inner.PDFViewerApplication) return inner;
+			}
+		}
+		return null;
+	},
+
+	/**
+	 * Debug trace for the highlight path; visible in Help > Debug Output Logging.
+	 * @param {string} message
+	 * @returns {void}
+	 */
+	highlightLog(message) {
+		if (this.plugin && this.plugin.log) this.plugin.log(`[highlight] ${message}`);
+		// @ts-ignore - Zotero is a global in this context
+		if (typeof Zotero !== 'undefined' && Zotero.debug) Zotero.debug(`[zotero-rag highlight] ${message}`);
+	},
+
+	/**
+	 * Reduce text to what actually distinguishes it inside a PDF: lowercase letters
+	 * and digits. Whitespace, punctuation and hyphens are dropped because the same
+	 * passage is spelled differently by the extractor and by the viewer
+	 * ("alterna-tive" vs "alternative", "RNA s" vs "RNAs"). Accents are folded so
+	 * both sides agree.
+	 * @param {string} text - Any text
+	 * @returns {string} Normalized text
+	 */
+	normalizeForMatch(text) {
+		let out = '';
+		for (const ch of String(text || '')) {
+			const folded = ch.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+			for (const c of folded) {
+				if (/[a-z0-9]/.test(c)) out += c;
+			}
+		}
+		return out;
+	},
+
+	/**
+	 * Normalize a list of strings while remembering where every kept character came
+	 * from, so a match can be turned back into a DOM position.
+	 * @param {string[]} texts - One entry per text node, in document order
+	 * @returns {{haystack: string, map: Array<[number, number]>}} Normalized text and
+	 *   `map[i] = [index into texts, character offset in that text]`
+	 */
+	buildNormalizedIndex(texts) {
+		let haystack = '';
+		const map = [];
+		texts.forEach((text, nodeIndex) => {
+			const raw = String(text || '');
+			for (let i = 0; i < raw.length; i++) {
+				const folded = raw[i].normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+				for (const c of folded) {
+					if (/[a-z0-9]/.test(c)) {
+						haystack += c;
+						map.push([nodeIndex, i]);
+					}
+				}
+			}
+		});
+		return { haystack, map };
+	},
+
+	/**
+	 * Candidate needles for a snippet, longest first: the whole passage, then its
+	 * sentences, then shrinking word windows. The whole passage can miss when the
+	 * viewer interleaves something the extractor did not (a running header, a folio),
+	 * and the shorter probes still land on the same passage.
+	 * @param {string} snippet - Passage text from the backend
+	 * @returns {string[]} Normalized probes, longest first
+	 */
+	/**
+	 * Candidate needles for one passage, most specific first: the sentence the answer
+	 * quoted for this citation, then the passage's sentences (longest first), then a
+	 * short word window. The whole passage is never a probe: it spans headings and
+	 * figure captions, and matching it paints far more than the cited sentence.
+	 * @param {string} snippet - Passage text from the backend
+	 * @param {string} [lead] - Sentence the answer used to introduce the citation
+	 * @returns {string[]} Normalized probes, most specific first
+	 */
+	matchProbes(snippet, lead = '') {
+		const probes = [];
+		const push = (text) => {
+			const normalized = this.normalizeForMatch(text);
+			if (normalized.length >= 40 && !probes.includes(normalized)) probes.push(normalized);
+		};
+		push(lead);
+		const text = String(snippet || '').replace(/\s+/g, ' ').trim();
+		text.split(/(?<=[.!?])\s+/)
+			.filter((sentence) => sentence.split(' ').length >= 6)
+			.sort((a, b) => b.length - a.length)
+			.forEach(push);
+		const words = text.split(' ');
+		if (words.length > 30) push(words.slice(0, 30).join(' '));
+		return probes;
+	},
+
+	/**
+	 * Highlight the passage a citation points at: find the cited page, match the
+	 * backend's snippet against that page's own text layer, and paint it. The
+	 * highlight is a plain DOM span, so the next click removes it and nothing is
+	 * ever written to the library.
+	 * @param {any} reader - Zotero reader instance
+	 * @param {string} snippet - Passage text from the backend
+	 * @param {number|null} page - 1-based PDF page to try first
+	 * @returns {Promise<boolean>} Whether something was highlighted
+	 */
+	async applyReaderHighlight(reader, snippet, page = null, lead = '') {
+		const probes = this.matchProbes(snippet, lead);
+		if (!probes.length) {
+			this.highlightLog(`snippet too short to match (${String(snippet || '').length} chars)`);
+			return false;
+		}
+		// The viewer iframe and the cited page both appear asynchronously.
+		let win = null;
+		let pageEl = null;
+		for (let attempt = 0; attempt < 60; attempt++) {
+			win = win || this.readerWindow(reader);
+			pageEl = win && page ? win.document.querySelector(`.page[data-page-number="${page}"]`) : null;
+			if (pageEl && pageEl.querySelector('.textLayer span')) break;
+			await new Promise((resolve) => setTimeout(resolve, 150));
+		}
+		if (!win) {
+			this.highlightLog('viewer window not found (pdf.js iframe missing?)');
+			return false;
+		}
+		const doc = win.document;
+		if (!pageEl) {
+			this.highlightLog(`page ${page} not found among ${doc.querySelectorAll('.page[data-page-number]').length} pages`);
+		}
+		this.clearReaderHighlights(doc);
+		const pages = [];
+		if (pageEl) pages.push(pageEl);
+		doc.querySelectorAll('.page[data-page-number]').forEach((el) => {
+			if (el !== pageEl) pages.push(el);
+		});
+		for (const el of pages) {
+			const range = this.findRangeInPage(el, probes);
+			if (range) {
+				this.wrapRange(range);
+				this.highlightLog(`highlighted on page ${el.getAttribute('data-page-number')}`
+					+ ` (${range.toString().replace(/\s+/g, ' ').trim().length} chars)`);
+				return true;
+			}
+		}
+		this.highlightLog(`no match in ${pages.length} page(s); first probe: ${probes[0].slice(0, 60)}`);
+		return false;
+	},
+
+	/**
+	 * Locate the first probe that occurs in one page's text layer.
+	 * @param {Element} pageEl - A `.page` element of the viewer
+	 * @param {string[]} probes - Normalized needles, longest first
+	 * @returns {Range|null} Range covering the match
+	 */
+	findRangeInPage(pageEl, probes) {
+		const doc = pageEl.ownerDocument;
+		const walker = doc.createTreeWalker(pageEl, 4 /* NodeFilter.SHOW_TEXT */);
+		const nodes = [];
+		let node;
+		while ((node = walker.nextNode())) {
+			if (node.parentElement && node.parentElement.closest('.zr-citation-highlight')) continue;
+			nodes.push(node);
+		}
+		if (!nodes.length) return null;
+		const { haystack, map } = this.buildNormalizedIndex(nodes.map((n) => n.textContent));
+		for (const probe of probes) {
+			const at = haystack.indexOf(probe);
+			if (at < 0) continue;
+			const [startIndex, startOffset] = map[at];
+			const [endIndex, endOffset] = map[at + probe.length - 1];
+			const range = doc.createRange();
+			range.setStart(nodes[startIndex], startOffset);
+			range.setEnd(nodes[endIndex], endOffset + 1);
+			return range;
+		}
+		return null;
+	},
+
+	/**
+	 * Wrap the text nodes covered by a range in highlight spans.
+	 * @param {Range} range - Range to paint
+	 * @returns {void}
+	 */
+	wrapRange(range) {
+		const doc = range.startContainer.ownerDocument;
+		const startContainer = range.startContainer;
+		const endContainer = range.endContainer;
+		const nodes = [];
+		if (startContainer === endContainer && startContainer.nodeType === 3) {
+			nodes.push(startContainer);
+		} else {
+			const walker = doc.createTreeWalker(range.commonAncestorContainer, 4);
+			let node;
+			while ((node = walker.nextNode())) {
+				try {
+					if (range.intersectsNode(node)) nodes.push(node);
+				} catch (error) {
+					// Detached node; nothing to paint.
+				}
+			}
+		}
+		for (const node of nodes) {
+			const start = node === startContainer ? range.startOffset : 0;
+			const end = node === endContainer ? range.endOffset : node.textContent.length;
+			if (end <= start) continue;
+			const part = doc.createRange();
+			part.setStart(node, start);
+			part.setEnd(node, end);
+			const span = doc.createElement('span');
+			span.className = 'zr-citation-highlight';
+			// position:static overrides the text layer's absolutely positioned spans;
+			// pdf.js paints the glyphs transparently from the canvas, so only the
+			// background of this span shows.
+			// Solid saturated green with multiply: the glyphs live on the canvas
+			// *behind* this span, so a plain opaque fill would hide them. Multiply
+			// leaves black text black (black x green = black) and tints the white page.
+			span.style.cssText = 'position:static;background:#5CB85C;mix-blend-mode:multiply;'
+				+ 'border-radius:2px;box-shadow:0 0 0 1px rgba(27,94,32,0.5)';
+			try {
+				part.surroundContents(span);
+			} catch (error) {
+				// Range crossing an element boundary cannot be wrapped; leave that node.
+			}
+		}
+	},
+
+	/**
+	 * Remove every highlight this plugin painted in a reader document.
+	 * @param {Document} doc - The reader's document
+	 * @returns {void}
+	 */
+	clearReaderHighlights(doc) {
+		doc.querySelectorAll('.zr-citation-highlight').forEach((span) => {
+			const parent = span.parentNode;
+			while (span.firstChild) parent.insertBefore(span.firstChild, span);
+			parent.removeChild(span);
+			if (parent.normalize) parent.normalize();
+		});
 	},
 
 	/**
