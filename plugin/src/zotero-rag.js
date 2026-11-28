@@ -2051,9 +2051,11 @@ class ZoteroRAGPlugin {
 	 * @param {string} displayText - Display text (e.g., "Smith et al., 2020")
 	 * @param {string|null} [pageLabel] - Optional page or section label cited by the LLM (e.g. "5" or "0.3.1")
 	 * @param {string|null} [textAnchor] - Optional quote context shown as tooltip
+	 * @param {number|null} [sourceNum] - 1-indexed source number, carried as data-source so the
+	 *   dialog can look up that source's snippet and highlight it in the PDF
 	 * @returns {string} HTML anchor element
 	 */
-	formatCitationHTML(uri, displayText, pageLabel = null, textAnchor = null) {
+	formatCitationHTML(uri, displayText, pageLabel = null, textAnchor = null, sourceNum = null) {
 		let label = this.escapeHTML(displayText);
 		let title = "";
 
@@ -2064,7 +2066,8 @@ class ZoteroRAGPlugin {
 		if (textAnchor) {
 			title = this.escapeHTML(textAnchor);
 		}
-		return `<a href="${uri}" title="${title}">(${label})</a>`;
+		const sourceAttr = sourceNum !== null ? ` data-source="${sourceNum}"` : "";
+		return `<a href="${uri}" title="${title}"${sourceAttr}>(${label})</a>`;
 	}
 
 	/**
@@ -2192,7 +2195,7 @@ class ZoteroRAGPlugin {
 				const uri = this.buildZoteroPDFURI(source, libraryType, item, page);
 
 				// Generate citation HTML — pass raw page string (may be a section like "0.3.1")
-				const citationHTML = this.formatCitationHTML(uri, displayText, pageRaw, source.text_anchor);
+				const citationHTML = this.formatCitationHTML(uri, displayText, pageRaw, source.text_anchor, sourceNum);
 				citationSpans.push(citationHTML);
 			}
 
