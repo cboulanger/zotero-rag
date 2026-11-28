@@ -7,12 +7,19 @@ without them; the capability then reports the missing package.
 import asyncio
 import logging
 import os
+import threading
 from typing import Any, Callable, Optional
 
 from backend.config.presets import EmbeddingConfig
 from backend.services.embeddings import EmbeddingService
 
 logger = logging.getLogger(__name__)
+
+# Process-wide model cache: make_embedding_service() builds a fresh service per
+# request, so without this every request would load another full copy of the
+# weights. Measured: bge-m3 fp32 is 2.27 GB, two copies OOM on a 4 GB GPU.
+_model_cache: dict[tuple, Any] = {}
+_model_lock = threading.Lock()
 
 
 class LocalEmbeddingService(EmbeddingService):
@@ -68,11 +75,20 @@ class LocalEmbeddingService(EmbeddingService):
                 except ImportError:
                     pass
 
-            self._model = SentenceTransformer(self.config.model_name, **model_kwargs)
-            logger.debug(
-                f"Model loaded on {model_kwargs.get('device', 'cpu')}. "
-                f"Embedding dimension: {self._model.get_sentence_embedding_dimension()}"
+            key = (
+                self.config.model_name,
+                tuple(sorted((k, repr(v)) for k, v in model_kwargs.items())),
             )
+            with _model_lock:
+                model = _model_cache.get(key)
+                if model is None:
+                    model = SentenceTransformer(self.config.model_name, **model_kwargs)
+                    _model_cache[key] = model
+                    logger.info(
+                        f"Loaded embedding model on {model_kwargs.get('device', 'cpu')} "
+                        f"(dimension {model.get_sentence_embedding_dimension()})"
+                    )
+            self._model = model
 
     async def embed_text(self, text: str) -> list[float]:
         """Generate embedding for a single text."""
