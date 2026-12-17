@@ -10,11 +10,12 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import httpx
+from starlette.concurrency import run_in_threadpool
 import logging
 
 from backend.__version__ import __version__
 from backend.config.settings import get_settings
-from backend.dependencies import make_vector_store, resolve_zotero_identity
+from backend.dependencies import make_vector_store, reconnect_vector_store, resolve_zotero_identity
 from backend.services.access_gate import assert_safe_to_start
 from backend.services.caller_context import use_caller
 from backend.services.effective_preset import get_user_preset, standin_applies, use_preset
@@ -282,8 +283,14 @@ async def health_check():
         else:
             qdrant_status, qdrant_error = "local-mode", None
 
+    vector_store = getattr(app.state, "vector_store", None)
+    if vector_store is None:
+        # Opening it blocks (Qdrant client, embedding service): keep it off the event loop.
+        vector_store = await run_in_threadpool(reconnect_vector_store, app)
+    vector_store_ok = vector_store is not None
     result: dict = {
-        "status": "healthy",
+        "status": "healthy" if vector_store_ok else "degraded",
+        "vector_store": {"status": "ok" if vector_store_ok else "unavailable"},
         "kreuzberg": {
             "url": kreuzberg_url,
             "status": kreuzberg_status,

@@ -11,6 +11,7 @@ from fastapi import APIRouter, Request
 
 from backend.__version__ import __version__
 from backend.config.settings import get_settings
+from backend.dependencies import get_vector_store
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +19,7 @@ router = APIRouter()
 
 
 def _db_stats(request: Request) -> dict:
-    vector_store = getattr(request.app.state, "vector_store", None)
+    vector_store = get_vector_store(request)
     if vector_store is None:
         return {"error": "vector store not initialised"}
     try:
@@ -48,7 +49,7 @@ def status(request: Request) -> dict:
 
     settings = get_settings()
     preset = settings.get_hardware_preset()
-    vector_store = getattr(request.app.state, "vector_store", None)
+    vector_store = get_vector_store(request)
     db_stats = _db_stats(request)
     rag_cfg = preset.rag
     response: dict[str, Any] = {
