@@ -221,6 +221,7 @@ sudo env "PATH=$PATH:/usr/sbin:/sbin" node bin/container.mjs deploy ...
 | `--tag TAG` | `latest` | Image tag |
 | `--name NAME` | `zotero-rag-<tag>` | Container name |
 | `--port PORT` | `8119` | Host port |
+| `--bind ADDR` | `127.0.0.1` | Host address the port is published on; `0.0.0.0` exposes it on all interfaces |
 | `--data-dir DIR` | — | Host path mounted at `/data`; sets `MODEL_WEIGHTS_PATH` (and Qdrant storage if `--qdrant-data-dir` is unset) |
 | `--qdrant-data-dir DIR` | — | Override Qdrant storage path (default: `<data-dir>/qdrant-server`) |
 | `--env KEY[=VAL]` | — | Extra env vars (repeatable); `KEY` alone transfers from host |
@@ -237,6 +238,7 @@ sudo env "PATH=$PATH:/usr/sbin:/sbin" node bin/container.mjs deploy ...
 | `--fqdn FQDN` | *(required)* | Domain name; triggers nginx + SSL setup |
 | `--tag TAG` | `latest` | Image tag |
 | `--port PORT` | `8119` | Host port |
+| `--bind ADDR` | `127.0.0.1` | Host address the port is published on (see below) |
 | `--data-dir DIR` | — | Persistent data directory |
 | `--env KEY[=VAL]` | — | Container env vars (repeatable) |
 | `--pull` | false | Pull image from registry before deploying |
@@ -256,6 +258,13 @@ sudo env "PATH=$PATH:/usr/sbin:/sbin" node bin/container.mjs deploy ...
 | `--restart-sidecars` | — | Restart kreuzberg/qdrant even if already running (default: skip if running) |
 | `--reconfigure-nginx` | — | Rewrite nginx config even if already set up |
 | `--reconfigure-ssl` | — | Re-run certbot even if SSL certificate already exists |
+
+The app port is published on `127.0.0.1` only (e.g. `-p 127.0.0.1:9119:8119`,
+or `PublishPort=127.0.0.1:9119:8119` in a Quadlet unit). nginx on the same host
+proxies to `127.0.0.1:<port>`, so clients reach the backend only through nginx
+over HTTPS. With `--no-nginx` on a remote server, pass `--bind 0.0.0.0` to make
+the backend reachable from other hosts. The Qdrant and kreuzberg sidecars publish
+no ports at all; the app reaches them over the `zotero-rag-net` network.
 
 ### Platform handling
 
@@ -282,6 +291,7 @@ node bin/deploy.mjs .env.deploy.myserver
 | `DEPLOY_TAG` | `--tag` |
 | `DEPLOY_DATA_DIR` | `--data-dir` |
 | `DEPLOY_PORT` | `--port` |
+| `DEPLOY_BIND` | `--bind` |
 | `DEPLOY_PULL=true` | `--pull` |
 | `DEPLOY_SSL=false` | `--no-ssl` |
 | `DEPLOY_NGINX=false` | `--no-nginx` |
