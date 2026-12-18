@@ -8,6 +8,8 @@ factory, consumed via FastAPI's Depends() injection.
 import json
 import logging
 import re
+import threading
+import time
 from pathlib import Path
 from typing import Optional
 from fastapi import HTTPException, Request
@@ -211,7 +213,13 @@ def make_vector_store() -> VectorStore:
     return store
 
 
-def get_vector_store(request: Request) -> VectorStore:
+# Minimum seconds between attempts to open the VectorStore after it failed.
+VECTOR_STORE_RETRY_INTERVAL_S = 30.0
+_vector_store_lock = threading.Lock()
+_vector_store_last_attempt: float = float("-inf")
+
+
+def get_vector_store(request: Request) -> Optional[VectorStore]:
     """
     FastAPI dependency that returns the application-wide VectorStore singleton.
 
@@ -219,5 +227,41 @@ def get_vector_store(request: Request) -> VectorStore:
     so all requests share a single Qdrant client and avoid the per-request
     lock-acquisition race that causes BlockingIOError / "already accessed by
     another instance" errors with the local Qdrant storage backend.
+
+    If it could not be opened at startup (e.g. Qdrant or the embedding service
+    was not yet reachable), it is opened on a later request, at most once every
+    ``VECTOR_STORE_RETRY_INTERVAL_S`` seconds. Returns None while that fails;
+    routes answer 503 then.
     """
-    return request.app.state.vector_store
+    store = getattr(request.app.state, "vector_store", None)
+    if store is not None:
+        return store
+    return reconnect_vector_store(request.app)
+
+
+def reconnect_vector_store(app) -> Optional[VectorStore]:
+    """
+    Open the VectorStore singleton on ``app.state`` if it is missing, rate-limited
+    to one attempt every ``VECTOR_STORE_RETRY_INTERVAL_S`` seconds across all
+    requests. Returns the store, or None if it is still unavailable.
+    """
+    global _vector_store_last_attempt
+    with _vector_store_lock:
+        store = getattr(app.state, "vector_store", None)
+        if store is not None:
+            return store
+        now = time.monotonic()
+        if now - _vector_store_last_attempt < VECTOR_STORE_RETRY_INTERVAL_S:
+            return None
+        _vector_store_last_attempt = now
+        try:
+            store = make_vector_store()
+        except Exception as e:
+            logger.warning(
+                f"VectorStore still unavailable: {e} — next attempt in "
+                f"{VECTOR_STORE_RETRY_INTERVAL_S:.0f}s"
+            )
+            return None
+        app.state.vector_store = store
+        logger.info("VectorStore singleton initialised after startup")
+        return store
