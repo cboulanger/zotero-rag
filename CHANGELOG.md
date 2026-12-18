@@ -1,3 +1,10 @@
+## [1.63.1](https://github.com/cboulanger/zotero-rag/compare/v1.63.0...v1.63.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **backend:** reopen the vector store after a failed startup ([4d85789](https://github.com/cboulanger/zotero-rag/commit/4d8578926a60fea3522e24cfab4fe44cbc284012))
+
 # [1.63.0](https://github.com/cboulanger/zotero-rag/compare/v1.62.0...v1.63.0) (2026-11-17)
 
 
