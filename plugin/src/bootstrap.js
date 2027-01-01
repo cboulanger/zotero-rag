@@ -5,6 +5,17 @@ function log(msg) {
 	Services.console.logStringMessage("Zotero RAG: " + msg);
 }
 
+/**
+ * Load one of the plugin's own scripts into this bootstrap scope. rootURI is a jar:file: (or,
+ * in development, file:) URI, which Services.scriptloader refuses from Firefox 153 (Zotero 11)
+ * on unless allowUnsafeURL is passed; Zotero 11 only allows it for now through a pref it plans
+ * to turn off. Older platforms ignore the option.
+ * @param {string} url
+ */
+function loadPluginScript(url) {
+	Services.scriptloader.loadSubScriptWithOptions(url, { target: globalThis, allowUnsafeURL: true });
+}
+
 function install() {
 	log("Installed");
 }
@@ -50,36 +61,36 @@ async function startup({ id, version, rootURI }) {
 	});
 
 	// Load Zotero Plugin Toolkit bundle
-	Services.scriptloader.loadSubScript(rootURI + 'toolkit.bundle.js');
+	loadPluginScript(rootURI + 'toolkit.bundle.js');
 
 	// Load the generic task queue before zotero-rag.js, which registers a
 	// metadata dispatcher on it and starts it during init().
-	Services.scriptloader.loadSubScript(rootURI + 'task_queue.js');
+	loadPluginScript(rootURI + 'task_queue.js');
 
 	// Eager, plugin-lifetime script — loaded once at startup, not per dialog
 	// window. dialog.js (loaded separately inside dialog.xhtml for that
 	// window's own scope) depends on MentionSearch for its two-phase
 	// "needs_client_evidence" protocol.
-	Services.scriptloader.loadSubScript(rootURI + 'mentions.js');
+	loadPluginScript(rootURI + 'mentions.js');
 
 	// Also eager, plugin-lifetime — ZoteroRAGPlugin's own methods (e.g.
 	// retryTimeoutSkippedAttachment(), called from the Fix Unavailable dialog)
 	// reference RemoteIndexer directly and must work even if the main search
 	// dialog (which separately loads its own window-scoped copy into
 	// dialog.xhtml for ZoteroRAGDialog's use) has never been opened.
-	Services.scriptloader.loadSubScript(rootURI + 'remote_indexer.js');
+	loadPluginScript(rootURI + 'remote_indexer.js');
 
 	// Plugin-lifetime too: polls the backend for attachment indexed/un-indexed
 	// events and keeps the emoji "indexed" tag in sync; also driven by the
 	// Preferences pane's Refresh button. Must load before zotero-rag.js starts it.
-	Services.scriptloader.loadSubScript(rootURI + 'indexed-tags.js');
+	loadPluginScript(rootURI + 'indexed-tags.js');
 
 	// Load main plugin script and preferences pane logic
-	Services.scriptloader.loadSubScript(rootURI + 'zotero-rag.js');
-	Services.scriptloader.loadSubScript(rootURI + 'provider-sections.js');
+	loadPluginScript(rootURI + 'zotero-rag.js');
+	loadPluginScript(rootURI + 'provider-sections.js');
 	// Pure helpers of the "Configure preset" dialog; the Preferences pane uses them for its summary.
-	Services.scriptloader.loadSubScript(rootURI + 'preset-dialog-view.js');
-	Services.scriptloader.loadSubScript(rootURI + 'preferences.js');
+	loadPluginScript(rootURI + 'preset-dialog-view.js');
+	loadPluginScript(rootURI + 'preferences.js');
 	ZoteroRAG.init({ id, version, rootURI });
 	Zotero.ZoteroRAG = ZoteroRAG;
 	ZoteroRAG.addToAllWindows();
@@ -97,6 +108,18 @@ function onMainWindowLoad({ window }) {
 function onMainWindowUnload({ window }) {
 	if (!ZoteroRAG) return;
 	ZoteroRAG.removeFromWindow(window);
+}
+
+// Zotero 11+: a window can have several library tabs, each with its own items toolbar, and
+// onMainWindowLoad runs before any of them exist. Older versions never call these.
+function onLibraryViewLoad({ window, libraryView }) {
+	if (!ZoteroRAG) return;
+	ZoteroRAG.addToLibraryView(window, libraryView);
+}
+
+function onLibraryViewUnload({ window, libraryView }) {
+	if (!ZoteroRAG) return;
+	ZoteroRAG.removeFromLibraryView(window, libraryView);
 }
 
 function shutdown() {
