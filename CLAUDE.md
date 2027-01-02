@@ -584,7 +584,9 @@ instrument each internal step to isolate exactly where a pipeline breaks
 ```js
 return await (async () => {
   const sandbox = {};
-  Services.scriptloader.loadSubScript("file:///absolute/path/to/plugin/src/mentions.js", sandbox);
+  // allowUnsafeURL: Zotero 11 (Firefox 153) refuses file: subscripts without it
+  Services.scriptloader.loadSubScriptWithOptions("file:///absolute/path/to/plugin/src/mentions.js",
+    { target: sandbox, allowUnsafeURL: true });
   const MentionSearch = sandbox.MentionSearch;
   const result = await MentionSearch.findMentionEvidence(
     [{ author: "sarat" }, { author: "silbey" }], [31]  // [31] = a Zotero internal libraryID
