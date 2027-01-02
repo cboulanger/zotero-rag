@@ -2287,9 +2287,11 @@ function badgePlugin() {
 	});
 	const btn = fakeElement({ hidden: 'true' });
 	const badge = fakeElement({ value: '' });
+	// A Zotero 7-10 window: the library UI lives in the document itself (no libraryViews).
 	const win = {
+		ZoteroPane: { getSelectedLibraryIDs: () => [1] },
 		document: {
-			getElementById: (id) => ({ 'zotero-rag-unavailable-btn': btn, 'zotero-rag-unavailable-badge': badge })[id] || null,
+			querySelector: (sel) => ({ '.zotero-rag-unavailable-btn': btn, '.zotero-rag-unavailable-badge': badge })[sel] || null,
 		},
 	};
 	zotero.Prefs = { get: (key) => prefs.get(key), set: (key, value) => { prefs.set(key, value); } };

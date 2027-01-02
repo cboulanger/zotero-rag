@@ -471,20 +471,24 @@ class ZoteroRAGPlugin {
 	}
 
 	/**
-	 * Add plugin UI elements to a window. Does nothing for a window that already has them:
+	 * Add plugin UI elements to a window. Does nothing for UI the window already has:
 	 * startup() adds to every open window and Zotero's onMainWindowLoad can follow for the same one.
+	 *
+	 * The Tools menu item belongs to the window. The toolbar buttons belong to a library view
+	 * (see addToLibraryView()): Zotero 11 can have several library tabs per window, each with its
+	 * own items toolbar, and calls onMainWindowLoad before any of them exist, so each view gets
+	 * its buttons from onLibraryViewLoad. Views that are already loaded get them here.
 	 * @param {Window} window - Zotero window
 	 * @returns {void}
 	 */
 	addToWindow(window) {
 		let doc = window.document;
-		if (doc.getElementById('zotero-rag-ask-question')) return;
 		const iconURL = `chrome://zotero-rag/content/icons/ask-rag.svg`;
 		const ui = this.toolkit.uiTool;
 
 		// Add menu item with icon under Tools menu
 		let toolsMenu = doc.getElementById('menu_ToolsPopup');
-		if (toolsMenu) {
+		if (toolsMenu && !doc.getElementById('zotero-rag-ask-question')) {
 			const menuitem = ui.createElement(doc, 'menuitem', {
 				namespace: 'xul',
 				id: 'zotero-rag-ask-question',
@@ -502,25 +506,79 @@ class ZoteroRAGPlugin {
 			this.storeAddedElement(menuitem);
 		}
 
-		const toolbar = doc.getElementById('zotero-items-toolbar');
-		if (toolbar) {
+		for (const view of this._getLibraryViews(window)) {
+			this.addToLibraryView(window, view);
+		}
+		// BC(<11): the library UI belongs to ZoteroPane itself, which dispatches collection changes.
+		if (!this._hasLibraryViews(window)) {
+			this._wrapCollectionSelected(window, /** @type {any} */ (window).ZoteroPane);
+		}
+	}
+
+	/**
+	 * Whether the window's ZoteroPane has Zotero 11's library views.
+	 * @param {Window} window - Zotero main window
+	 * @returns {boolean}
+	 */
+	_hasLibraryViews(window) {
+		const pane = /** @type {any} */ (window).ZoteroPane;
+		return !!pane && Array.isArray(pane.libraryViews);
+	}
+
+	/**
+	 * The loaded library views of a window. Zotero 11: the `<library-view>` elements of its
+	 * library tabs (a window may have none). BC(<11): a stand-in for the window's single
+	 * library UI, whose elements live in the document itself.
+	 * @param {Window} window - Zotero main window
+	 * @returns {any[]}
+	 */
+	_getLibraryViews(window) {
+		const pane = /** @type {any} */ (window).ZoteroPane;
+		if (!pane) return [];
+		if (this._hasLibraryViews(window)) {
+			return pane.libraryViews.filter((/** @type {any} */ view) => view && view.loaded !== false);
+		}
+		const doc = window.document;
+		return [{
+			legacy: true,
+			getElement: (/** @type {string} */ id) => doc.getElementById(id),
+			querySelector: (/** @type {string} */ selector) => doc.querySelector(selector),
+			querySelectorAll: (/** @type {string} */ selector) => doc.querySelectorAll(selector),
+		}];
+	}
+
+	/**
+	 * Add the toolbar buttons to one library view. The buttons carry classes, not ids, because
+	 * a window can hold several views and ids must stay unique.
+	 * Called from onLibraryViewLoad (Zotero 11) and from addToWindow().
+	 * @param {Window} window - Zotero main window
+	 * @param {any} view - a `<library-view>`, or the legacy stand-in from _getLibraryViews()
+	 * @returns {void}
+	 */
+	addToLibraryView(window, view) {
+		if (!view || view.loaded === false) return;
+		const doc = window.document;
+		const iconURL = `chrome://zotero-rag/content/icons/ask-rag.svg`;
+		const ui = this.toolkit.uiTool;
+
+		const toolbar = view.getElement('zotero-items-toolbar');
+		if (toolbar && !toolbar.querySelector('.zotero-rag-ask-btn')) {
 			// RAG ask-question toolbar button — inserted before the flex spacer that
 			// separates built-in buttons from the search bar (end of native icon group).
 			const spacerNode = toolbar.querySelector(':scope > [flex="1"]');
 			const ragBtn = ui.createElement(doc, 'toolbarbutton', {
 				namespace: 'xul',
-				id: 'zotero-rag-ask-btn',
+				classList: ['zotero-rag-added', 'zotero-rag-ask-btn'],
 				attributes: { tooltiptext: 'Ask a question (Zotero RAG)' },
 				styles: { listStyleImage: `url(${iconURL})` },
 				listeners: [{ type: 'command', listener: () => this.openQueryDialog(window) }],
 			});
 			toolbar.insertBefore(ragBtn, spacerNode || null);
-			this.storeAddedElement(ragBtn);
 
 			// Badge-style button for missing attachments
 			// @ts-ignore
 			const btn = /** @type {any} */ (doc.createXULElement('toolbarbutton'));
-			btn.id = 'zotero-rag-unavailable-btn';
+			btn.classList.add('zotero-rag-added', 'zotero-rag-unavailable-btn');
 			btn.setAttribute('hidden', 'true');
 			btn.setAttribute('tooltiptext', 'Missing attachment files — click to find and fix');
 			btn.style.cssText = [
@@ -543,7 +601,7 @@ class ZoteroRAGPlugin {
 
 			// @ts-ignore
 			const badge = /** @type {any} */ (doc.createXULElement('label'));
-			badge.id = 'zotero-rag-unavailable-badge';
+			badge.classList.add('zotero-rag-unavailable-badge');
 			badge.setAttribute('value', '');
 			badge.style.cssText = [
 				'position:absolute',
@@ -565,23 +623,59 @@ class ZoteroRAGPlugin {
 
 			btn.addEventListener('click', () => this.openFixUnavailableDialog(window));
 			toolbar.appendChild(btn);
-			this.storeAddedElement(btn);
 			// Initial async scan
 			this._scanUnavailableCount(window);
 		}
 
-		// Wrap ZoteroPane.onCollectionSelected to detect both collection and library switches.
-		// This is the only reliable hook — the Notifier 'collection' select event does not fire
-		// when switching between libraries (only within a library).
-		const pane = /** @type {any} */ (window.ZoteroPane);
-		if (pane && !pane._zoteroRagOrigOnCollectionSelected) {
-			pane._zoteroRagOrigOnCollectionSelected = pane.onCollectionSelected;
-			pane.onCollectionSelected = async (/** @type {any[]} */ ...args) => {
-				const result = await pane._zoteroRagOrigOnCollectionSelected.apply(pane, args);
-				clearTimeout(this._unavailableScanTimeout);
-				this._unavailableScanTimeout = setTimeout(() => this._scanUnavailableCount(window), 150);
-				return result;
-			};
+		// Zotero 11: each view handles its own collection changes; ZoteroPane.onCollectionSelected
+		// only forwards calls made through ZoteroPane, so a wrapper there would never see a click.
+		if (!view.legacy) this._wrapCollectionSelected(window, view);
+	}
+
+	/**
+	 * Remove the toolbar buttons from one library view (onLibraryViewUnload).
+	 * @param {Window} _window - Zotero main window
+	 * @param {any} view - a `<library-view>`
+	 * @returns {void}
+	 */
+	removeFromLibraryView(_window, view) {
+		if (!view) return;
+		for (const el of Array.from(view.querySelectorAll?.('.zotero-rag-added') || [])) {
+			/** @type {any} */ (el).remove();
+		}
+		this._unwrapCollectionSelected(view);
+	}
+
+	/**
+	 * Wrap `onCollectionSelected` to refresh the unavailable-attachments badge on both collection
+	 * and library switches. This is the only reliable hook: the Notifier 'collection' select event
+	 * does not fire when switching between libraries (only within a library).
+	 * @param {Window} window - Zotero main window
+	 * @param {any} target - ZoteroPane (BC(<11)) or a `<library-view>` (Zotero 11)
+	 * @returns {void}
+	 */
+	_wrapCollectionSelected(window, target) {
+		if (!target || target._zoteroRagOrigOnCollectionSelected) return;
+		const orig = target.onCollectionSelected;
+		if (typeof orig !== 'function') return;
+		target._zoteroRagOrigOnCollectionSelected = orig;
+		target.onCollectionSelected = async (/** @type {any[]} */ ...args) => {
+			const result = await orig.apply(target, args);
+			clearTimeout(this._unavailableScanTimeout);
+			this._unavailableScanTimeout = setTimeout(() => this._scanUnavailableCount(window), 150);
+			return result;
+		};
+	}
+
+	/**
+	 * Undo _wrapCollectionSelected().
+	 * @param {any} target - ZoteroPane or a `<library-view>`
+	 * @returns {void}
+	 */
+	_unwrapCollectionSelected(target) {
+		if (target && target._zoteroRagOrigOnCollectionSelected) {
+			target.onCollectionSelected = target._zoteroRagOrigOnCollectionSelected;
+			delete target._zoteroRagOrigOnCollectionSelected;
 		}
 	}
 
@@ -620,12 +714,15 @@ class ZoteroRAGPlugin {
 		for (let id of this.addedElementIDs) {
 			doc.getElementById(id)?.remove();
 		}
+		// Toolbar buttons of every library view, loaded or not
+		for (const el of Array.from(doc.querySelectorAll('.zotero-rag-added'))) {
+			el.remove();
+		}
 		doc.querySelector('[href="zotero-rag.ftl"]')?.remove();
-		// Restore wrapped ZoteroPane.onCollectionSelected
 		const pane = /** @type {any} */ (window.ZoteroPane);
-		if (pane && pane._zoteroRagOrigOnCollectionSelected) {
-			pane.onCollectionSelected = pane._zoteroRagOrigOnCollectionSelected;
-			delete pane._zoteroRagOrigOnCollectionSelected;
+		this._unwrapCollectionSelected(pane);
+		if (pane && Array.isArray(pane.libraryViews)) {
+			for (const view of pane.libraryViews) this._unwrapCollectionSelected(view);
 		}
 	}
 
@@ -2593,20 +2690,30 @@ class ZoteroRAGPlugin {
 	}
 
 	/**
-	 * Update the toolbar button badge to show the persisted missingFiles count for the
-	 * current library.  The missingFiles pref is updated after each indexing run and
-	 * includes noFile + skipped_empty + skipped_timeout + parse_error items — the same
+	 * Update the toolbar button badges to show the persisted missingFiles count for the
+	 * current library of each of the window's library views. The missingFiles pref is
+	 * updated after each indexing run and includes noFile + skipped_empty + skipped_timeout + parse_error items — the same
 	 * set that appears in the Fix Unavailable Attachments dialog.
-	 * @param {Window} win - Zotero main window containing the label
+	 * @param {Window} win - Zotero main window containing the buttons
 	 * @returns {void}
 	 */
 	_scanUnavailableCount(win) {
-		const btn = /** @type {any} */ (win.document.getElementById('zotero-rag-unavailable-btn'));
-		const badge = /** @type {any} */ (win.document.getElementById('zotero-rag-unavailable-badge'));
+		for (const view of this._getLibraryViews(win)) {
+			this._scanUnavailableCountInView(win, view);
+		}
+	}
+
+	/**
+	 * _scanUnavailableCount() for one library view, using the library selected in that view.
+	 * @param {Window} win - Zotero main window
+	 * @param {any} view - a `<library-view>`, or the legacy stand-in from _getLibraryViews()
+	 * @returns {void}
+	 */
+	_scanUnavailableCountInView(win, view) {
+		const btn = /** @type {any} */ (view.querySelector('.zotero-rag-unavailable-btn'));
+		const badge = /** @type {any} */ (view.querySelector('.zotero-rag-unavailable-badge'));
 		if (!btn || !badge) return;
-		const pane = Zotero.getActiveZoteroPane();
-		if (!pane) return;
-		const libraryID = this._getSelectedLibraryIDCompat(pane);
+		const libraryID = this._getViewLibraryID(win, view);
 		if (!libraryID) {
 			btn.setAttribute('hidden', 'true');
 			return;
@@ -2627,6 +2734,23 @@ class ZoteroRAGPlugin {
 			this.log(`[_scanUnavailableCount] error: ${e}`);
 			btn.setAttribute('hidden', 'true');
 		}
+	}
+
+	/**
+	 * The library selected in a library view. Zotero 11 views have their own collections
+	 * pane; BC(<11): the window's ZoteroPane.
+	 * @param {Window} win - Zotero main window
+	 * @param {any} view - a `<library-view>`, or the legacy stand-in from _getLibraryViews()
+	 * @returns {number|null}
+	 */
+	_getViewLibraryID(win, view) {
+		const collectionsView = view.legacy ? null : view.collectionsView;
+		if (collectionsView && typeof collectionsView.getSelectedLibraryIDs === 'function') {
+			const ids = collectionsView.getSelectedLibraryIDs();
+			return ids.length ? ids[0] : null;
+		}
+		const pane = /** @type {any} */ (win).ZoteroPane || Zotero.getActiveZoteroPane();
+		return pane ? this._getSelectedLibraryIDCompat(pane) : null;
 	}
 
 	/**

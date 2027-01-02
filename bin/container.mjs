@@ -68,6 +68,32 @@ const QDRANT_IMAGE = 'docker.io/qdrant/qdrant:v1.15';
 const QDRANT_PORT = 6333;
 const DEFAULT_PORT = 8119;
 const CONTAINER_PORT = 8119;
+// Host address the app port is published on. Loopback by default: in a deployment
+// nginx (on the same host) is the only intended client and proxies to 127.0.0.1.
+// Pass --bind 0.0.0.0 (DEPLOY_BIND=0.0.0.0) only to expose the backend directly.
+export const DEFAULT_BIND_ADDRESS = '127.0.0.1';
+
+/**
+ * Build the host side of a port publication, e.g. "127.0.0.1:9119:8119".
+ * @param {number} port - host port
+ * @param {string} [bindAddress] - host address to bind (default: loopback)
+ * @returns {string}
+ */
+export function publishSpec(port, bindAddress = DEFAULT_BIND_ADDRESS) {
+  const host = bindAddress.includes(':') ? `[${bindAddress}]` : bindAddress;
+  return `${host}:${port}:${CONTAINER_PORT}`;
+}
+
+/**
+ * Host to probe for the readiness check: the bound address, or loopback when the
+ * port is bound to all interfaces.
+ * @param {string} [bindAddress]
+ * @returns {string}
+ */
+export function healthCheckHost(bindAddress = DEFAULT_BIND_ADDRESS) {
+  if (bindAddress === '0.0.0.0' || bindAddress === '::') return '127.0.0.1';
+  return bindAddress.includes(':') ? `[${bindAddress}]` : bindAddress;
+}
 const DEFAULT_ZOTERO_HOST = 'http://host.docker.internal:23119';
 const NETWORK_NAME = `${APP_NAME}-net`;
 
@@ -628,12 +654,13 @@ function addEnvArgs(runArgs, envSpecs) {
  *   extraEnv?: Array<{key: string, value: string}>,
  *   addHost?: boolean,
  *   network?: string,
+ *   bindAddress?: string,
  * }} cfg
  */
 async function startContainer(cfg) {
-  const { name, imageName, port, detach = true, restart, env, volumes = [], extraEnv = [], addHost, network } = cfg;
+  const { name, imageName, port, detach = true, restart, env, volumes = [], extraEnv = [], addHost, network, bindAddress } = cfg;
 
-  const args = ['run', detach ? '-d' : '', '--name', name, '-p', `${port}:${CONTAINER_PORT}`].filter(Boolean);
+  const args = ['run', detach ? '-d' : '', '--name', name, '-p', publishSpec(port, bindAddress)].filter(Boolean);
 
   if (restart) args.push('--restart', restart);
   if (addHost) {
@@ -718,7 +745,7 @@ function isContainerRunning(name) {
 
 /**
  * @param {{
- *   tag?: string, name?: string, port?: number, detach?: boolean,
+ *   tag?: string, name?: string, port?: number, bind?: string, detach?: boolean,
  *   dataDir?: string, qdrantDataDir?: string, zoteroHost?: string, env?: string[],
  *   volume?: string[], restart?: string, noKreuzberg?: boolean, noQdrant?: boolean,
  *   clearLog?: boolean
@@ -776,6 +803,7 @@ async function handleStart(options) {
   try {
     await startContainer({
       name, imageName, port, detach,
+      bindAddress: options.bind || DEFAULT_BIND_ADDRESS,
       restart: options.restart,
       env: options.env,
       volumes, extraEnv, addHost,
@@ -836,7 +864,7 @@ async function handleStop(options) {
 // ============================================================================
 
 /**
- * @param {{name?: string, tag?: string, port?: number, dataDir?: string, zoteroHost?: string, env?: string[], volume?: string[], restart?: string, clearLog?: boolean}} options
+ * @param {{name?: string, tag?: string, port?: number, bind?: string, dataDir?: string, zoteroHost?: string, env?: string[], volume?: string[], restart?: string, clearLog?: boolean}} options
  */
 async function handleRestart(options) {
   console.log('Zotero RAG - Container Restart');
@@ -1130,6 +1158,7 @@ export function writeServiceEnvFile(serviceName, env) {
  *   extraEnv?: Array<{key: string, value: string}>,
  *   addHost?: boolean,
  *   network?: string,
+ *   bindAddress?: string,
  * }} cfg
  * @param {string} [kreuzbergService] - systemd service name of the kreuzberg sidecar to depend on
  * @param {string} [kreuzbergContainerName] - container name to force-recreate on every (re)start
@@ -1139,7 +1168,7 @@ export function writeServiceEnvFile(serviceName, env) {
  * @returns {string}
  */
 export function buildQuadletContent(cfg, kreuzbergService, kreuzbergContainerName, qdrantService, qdrantContainerName, envFilePath) {
-  const { name, imageName, port, volumes = [], extraEnv = [], addHost, network } = cfg;
+  const { name, imageName, port, volumes = [], extraEnv = [], addHost, network, bindAddress } = cfg;
   const sidecars = [kreuzbergService, qdrantService].filter(Boolean).map(s => `${s}.service`);
   const afterTargets = sidecars.length
     ? `network-online.target ${sidecars.join(' ')}`
@@ -1159,7 +1188,7 @@ export function buildQuadletContent(cfg, kreuzbergService, kreuzbergContainerNam
   // Qdrant stays a hard Requires=; the readiness probe below blocks startup on it.
   if (kreuzbergService) lines.push(`Wants=${kreuzbergService}.service`);
   if (qdrantService) lines.push(`Requires=${qdrantService}.service`);
-  lines.push('', '[Container]', `ContainerName=${name}`, `Image=${imageName}`, `PublishPort=${port}:${CONTAINER_PORT}`);
+  lines.push('', '[Container]', `ContainerName=${name}`, `Image=${imageName}`, `PublishPort=${publishSpec(port, bindAddress)}`);
 
   if (network) lines.push(`Network=${network}`);
 
@@ -1263,14 +1292,14 @@ function isQuadletAvailable() {
  * @returns {string}
  */
 export function buildLegacyUnitContent(cfg, kreuzbergService, kreuzbergContainerName, qdrantService, qdrantContainerName, envFilePath) {
-  const { name, imageName, port, volumes = [], extraEnv = [], addHost, network } = cfg;
+  const { name, imageName, port, volumes = [], extraEnv = [], addHost, network, bindAddress } = cfg;
 
   let hostIp = 'host-gateway';
   if (addHost) {
     try { hostIp = execSync("hostname -I | awk '{print $1}'", { encoding: 'utf8' }).trim(); } catch {}
   }
 
-  const runArgs = ['--rm', '--name', name, '-p', `${port}:${CONTAINER_PORT}`];
+  const runArgs = ['--rm', '--name', name, '-p', publishSpec(port, bindAddress)];
   if (network) runArgs.push('--network', network);
   if (addHost) runArgs.push(`--add-host=host.docker.internal:${hostIp}`);
   for (const { key, value } of extraEnv) runArgs.push('-e', `${key}=${value}`);
@@ -1467,7 +1496,7 @@ function setupSystemdService(serviceName, cfg, kreuzberg, qdrant) {
 
 /**
  * @param {{
- *   fqdn: string, tag?: string, port?: number, name?: string,
+ *   fqdn: string, tag?: string, port?: number, bind?: string, name?: string,
  *   dataDir?: string, qdrantDataDir?: string, env?: string[],
  *   pull?: boolean, rebuild?: boolean, cache?: boolean, localModels?: boolean, platform?: string,
  *   nginx?: boolean, ssl?: boolean, email?: string, maxBodySize?: string,
@@ -1498,12 +1527,16 @@ async function handleDeploy(options) {
 
   const tag = options.tag || 'latest';
   const port = options.port || DEFAULT_PORT;
+  const bindAddress = options.bind || DEFAULT_BIND_ADDRESS;
   const containerName = options.name || `${APP_NAME}-${options.fqdn.replace(/\./g, '-')}`;
   const kreuzbergName = `${containerName}-kreuzberg`;
   const email = options.email || `admin@${options.fqdn}`;
   const qdrantStoragePath = resolveQdrantStoragePath(options.qdrantDataDir, options.dataDir);
 
-  console.log(`[INFO] FQDN: ${options.fqdn}  Container: ${containerName}  Tag: ${tag}  Port: ${port}`);
+  console.log(`[INFO] FQDN: ${options.fqdn}  Container: ${containerName}  Tag: ${tag}  Port: ${bindAddress}:${port}`);
+  if (!useNginx && bindAddress === DEFAULT_BIND_ADDRESS && !['localhost', '127.0.0.1'].includes(options.fqdn)) {
+    console.log(`[WARNING] --no-nginx with the port bound to ${bindAddress}: the backend is reachable from this host only. Pass --bind 0.0.0.0 (DEPLOY_BIND=0.0.0.0) to expose it directly.`);
+  }
   console.log(`[INFO] nginx: ${useNginx}  ssl: ${useSSL}`);
   if (options.dataDir) console.log(`[INFO] Data dir: ${options.dataDir} -> /data`);
 
@@ -1591,6 +1624,7 @@ async function handleDeploy(options) {
     extraEnv,
     addHost: process.platform === 'linux',
     network: NETWORK_NAME,
+    bindAddress,
   };
 
   if (options.systemdService) {
@@ -1621,7 +1655,7 @@ async function handleDeploy(options) {
   console.log('[INFO] Waiting for container to be ready...');
   let ready = false;
   for (let i = 1; i <= 120; i++) {
-    try { execSync(`curl -sf http://localhost:${port}/health`, { stdio: 'ignore' }); ready = true; break; }
+    try { execSync(`curl -sf http://${healthCheckHost(bindAddress)}:${port}/health`, { stdio: 'ignore' }); ready = true; break; }
     catch { if (i % 10 === 0) console.log(`[INFO] Attempt ${i}/120...`); await new Promise(r => setTimeout(r, 2000)); }
   }
   if (!ready) console.log('[WARNING] Container may not be fully ready, continuing anyway...');
@@ -1808,6 +1842,7 @@ program
   .option('--tag <tag>', 'Image tag (default: latest)')
   .option('--name <name>', `Container name (default: ${APP_NAME}-<tag>)`)
   .option('--port <port>', `Host port (default: ${DEFAULT_PORT})`, parseInt)
+  .option('--bind <address>', `Host address to publish the port on (default: ${DEFAULT_BIND_ADDRESS}; 0.0.0.0 = all interfaces)`)
   .option('--data-dir <dir>', 'Host path mounted at /data')
   .option('--zotero-host <url>', `Zotero API URL (default: ${DEFAULT_ZOTERO_HOST})`)
   .option('--env <var>', 'Env var KEY or KEY=VAL (repeatable)', collect, [])
@@ -1834,6 +1869,7 @@ program
   .option('--name <name>', `Container name (default: ${APP_NAME}-latest)`)
   .option('--tag <tag>', 'Image tag (if creating new container)')
   .option('--port <port>', 'Host port (if creating new container)', parseInt)
+  .option('--bind <address>', `Host address to publish the port on (if creating new container; default: ${DEFAULT_BIND_ADDRESS})`)
   .option('--data-dir <dir>', 'Data directory (if creating new container)')
   .option('--zotero-host <url>', 'Zotero API URL (if creating new container)')
   .option('--env <var>', 'Env var (if creating new container, repeatable)', collect, [])
@@ -1858,6 +1894,7 @@ program
   .requiredOption('--fqdn <fqdn>', 'Fully qualified domain name')
   .option('--tag <tag>', 'Image tag (default: latest)')
   .option('--port <port>', `Host port (default: ${DEFAULT_PORT})`, parseInt)
+  .option('--bind <address>', `Host address to publish the port on (default: ${DEFAULT_BIND_ADDRESS}; nginx proxies to it; env: DEPLOY_BIND)`)
   .option('--name <name>', 'Container name')
   .option('--data-dir <dir>', 'Persistent data directory (mounted at /data)')
   .option('--qdrant-data-dir <dir>', 'Host path for Qdrant persistent storage (default: <data-dir>/qdrant-server)')
